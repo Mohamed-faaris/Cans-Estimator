@@ -406,6 +406,68 @@ def bake_top_lid_texture(source, source_image, original_uv_name, z1,
     return image,coverage,len(pixel_indices),tested
 
 
+def render_source_top_texture(source, source_image, original_uv_name,
+                              lid_radius, z1, texture_size, output_path):
+    """
+    Render the scanned lid straight from above using its original UV texture.
+    This preserves the real lid appearance and avoids triangular UV interpolation.
+    """
+    material=bpy.data.materials.new("Source_Top_Ortho_Emission")
+    material.use_nodes=True
+    nodes,links=material.node_tree.nodes,material.node_tree.links
+    nodes.clear()
+    uv=nodes.new("ShaderNodeUVMap")
+    uv.uv_map=original_uv_name
+    tex=nodes.new("ShaderNodeTexImage")
+    tex.image=source_image
+    tex.interpolation="Linear"
+    tex.extension="REPEAT"
+    emission=nodes.new("ShaderNodeEmission")
+    output=nodes.new("ShaderNodeOutputMaterial")
+    links.new(uv.outputs["UV"],tex.inputs["Vector"])
+    links.new(tex.outputs["Color"],emission.inputs["Color"])
+    links.new(emission.outputs[0],output.inputs["Surface"])
+    source.data.materials.clear()
+    source.data.materials.append(material)
+
+    scene=bpy.context.scene
+    camera_data=bpy.data.cameras.new("Source_Top_Ortho_Camera")
+    camera=bpy.data.objects.new("Source_Top_Ortho_Camera",camera_data)
+    bpy.context.collection.objects.link(camera)
+    scene.camera=camera
+    camera.location=(0.0,0.0,z1+0.25)
+    camera.rotation_euler=(0.0,0.0,0.0)  # camera local -Z looks vertically down
+    camera_data.type="ORTHO"
+    # A slight overscan retains the scanned rolled edge around the lid.
+    camera_data.ortho_scale=lid_radius*2.08
+
+    scene.render.engine="CYCLES"
+    scene.cycles.samples=1
+    scene.render.resolution_x=texture_size
+    scene.render.resolution_y=texture_size
+    scene.render.resolution_percentage=100
+    scene.render.film_transparent=True
+    scene.render.image_settings.file_format="PNG"
+    scene.render.image_settings.color_mode="RGBA"
+    scene.render.filepath=str(output_path)
+    scene.view_settings.view_transform="Standard"
+    bpy.ops.render.render(write_still=True)
+
+    image=bpy.data.images.load(str(output_path),check_existing=False)
+    image.name="Source_Top_Lid_Ortho_Texture"
+    image.pack()
+    pixels=np.asarray(image.pixels[:],dtype=np.float32).reshape(
+        texture_size,texture_size,4)
+    # Coverage is measured only in the circular lid image area.
+    yy,xx=np.ogrid[:texture_size,:texture_size]
+    cx=(xx+0.5-texture_size/2)/(texture_size/2)
+    cy=(yy+0.5-texture_size/2)/(texture_size/2)
+    circle=(cx*cx+cy*cy)<=1.0
+    alpha=pixels[:,:,3]
+    coverage=float(np.mean(alpha[circle]>0.98))
+    return image,coverage
+
+
 def assign_final_materials(obj, baked_image, top_lid_image):
     shell = bpy.data.materials.new("Outer_Shell_Baked_Texture")
     shell.use_nodes = True
@@ -467,6 +529,9 @@ def assign_final_materials(obj, baked_image, top_lid_image):
 
 def render_views(obj, outdir, name, size):
     scene = bpy.context.scene
+    # Top-texture capture uses a transparent world; restore an opaque studio
+    # background for every product render and overhead pose.
+    scene.render.film_transparent = False
     world = bpy.data.worlds.new("Simple_Can_Studio")
     world.use_nodes = True
     world.node_tree.nodes["Background"].inputs["Color"].default_value = (0.14, 0.16, 0.19, 1)
@@ -493,7 +558,7 @@ def render_views(obj, outdir, name, size):
     bpy.context.collection.objects.link(cam)
     scene.camera = cam
     cam_data.type = "ORTHO"
-    cam_data.ortho_scale = span*2.0
+    cam_data.ortho_scale = span*1.65
     scene.render.engine = "CYCLES"
     scene.cycles.samples = 16
     scene.render.resolution_x = size
@@ -504,7 +569,11 @@ def render_views(obj, outdir, name, size):
         "front": (0,-3.5,0), "back": (0,3.5,0),
         "left": (-3.5,0,0), "right": (3.5,0,0),
         "top": (0,0,4), "bottom": (0,0,-4),
-        "perspective": (2,-3.5,1.8)
+        "perspective": (2,-3.5,1.8),
+        "overhead_front": (0,-3.5,4.5),
+        "overhead_front_right": (3.5,-3.5,4.5),
+        "overhead_back": (0,3.5,4.5),
+        "overhead_left": (-3.5,0,4.5)
     }
     outputs = []
     for label, direction in views.items():
@@ -536,9 +605,11 @@ def main():
     top_vertices,top_tris,top_uvs,top_radius=top_lid_source_triangles(
         source,original_uv_name,z1)
     top_texture_path=out/f"{args.name}_top_lid_texture.png"
-    top_image,top_coverage,top_valid_pixels,top_tested_pixels=bake_top_lid_texture(
-        source,source_image,original_uv_name,z1,top_radius,
+    top_image,top_coverage=render_source_top_texture(
+        source,source_image,original_uv_name,top_radius,z1,
         min(1024,args.texture_size),top_texture_path)
+    top_valid_pixels=int(top_coverage*top_image.size[0]*top_image.size[1])
+    top_tested_pixels=top_image.size[0]*top_image.size[1]
 
     texture_path = out / f"{args.name}_texture.png"
     baked_image, valid_ratio = bake_shell_texture(
@@ -557,6 +628,7 @@ def main():
         "can_diameter_mm": radius*2000,
         "top_lid_diameter_mm": top_radius*2000,
         "top_lid_texture_coverage": top_coverage,
+        "top_lid_texture_method": "direct orthographic render of source scan using original UV image",
         "top_lid_textured_pixels": top_valid_pixels,
         "top_lid_tested_pixels": top_tested_pixels,
         "top_lid_texture_size": [top_image.size[0],top_image.size[1]],

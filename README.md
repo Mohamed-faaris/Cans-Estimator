@@ -78,3 +78,17 @@ The cap dimensions come from the upper scan geometry:
 The top lid projection covered 83.8% of its circular texture area in the final sample run. Only pixels with no valid source-surface hit are filled with flat aluminum. The outer top rim and bottom remain flat aluminum. The result is still one mesh object with separate shell, aluminum and top-lid image materials.
 
 Final top texture: output/final/coca_cola_can_top_lid_texture.png.
+
+## Top-lid texture and overhead views (2026-11-28)
+
+The top lid texture is now created by a direct orthographic render of the original scanned can from above, using the source mesh's original UV image. It is not reconstructed from individual triangles. This preserves the scanned silver lid, pull-tab and rim appearance and avoids the distorted pinwheel pattern from barycentric triangle projection.
+
+The generated contact sheet now includes:
+- front, back, left and right
+- true top and bottom
+- perspective
+- four elevated overhead poses: front, front-right, back and left
+
+The top-texture capture uses transparency only for the texture itself. Product renders restore the opaque studio background before rendering, so overhead images do not have a black background.
+
+Final source dimensions remain 60.400 x 59.776 x 134.577 mm; the cylinder diameter is the mean transverse extent (60.088 mm). The top lid diameter is 51.573 mm.

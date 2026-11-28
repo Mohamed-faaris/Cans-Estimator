@@ -8,11 +8,12 @@ def main():
     parser.add_argument('input_dir', type=Path)
     parser.add_argument('--output', type=Path, default=None)
     parser.add_argument('--width', type=int, default=360)
+    parser.add_argument('--columns', type=int, default=4)
     args = parser.parse_args()
     files = sorted(args.input_dir.glob('*.png'))
     if not files:
         raise SystemExit(f'No PNG renders in {args.input_dir}')
-    cols, cell_w, cell_h = 3, args.width + 20, args.width + 40
+    cols, cell_w, cell_h = max(1, args.columns), args.width + 20, args.width + 40
     tiles = []
     for path in files:
         with Image.open(path) as source:
