@@ -1,0 +1,12 @@
+[project]
+name = "cans-estimator"
+version = "0.1.0"
+description = "Blender/Python pipeline for cylindrical scan estimation and texture projection"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Mohamed Faaris" }]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
