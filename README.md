@@ -72,3 +72,20 @@ assets/input/   Sample textured OBJ/MTL and maps
 scripts/        Original-scan renderer and cylindrical estimator
 output/         Generated local renders, meshes and reports (git-ignored)
 ```
+
+
+## Latest local validation (2026-11-28)
+
+Executed the original-scan renderer and estimator with Blender 5.3.0 against the included OBJ.
+
+- Original scan: seven views completed successfully in `output/final-review/`.
+- Estimator: completed successfully in `output/final-review-improved/estimate/`.
+- Exported `scanned_can.blend`, `scanned_can.glb`, a 2048x2048 baked image, measurements JSON and seven target renders.
+- The target preview now uses an emission material so lighting does not wash out the baked base colour.
+- Python syntax validation passed for all scripts.
+
+### Review finding — do not treat the rotational target as final
+
+The original scan views preserve the source label well. The generated rotational target still has large black/missing label regions in its baked texture. The scan is dented and non-axisymmetric, and the current selected-to-active bake does not transfer enough of the source texture reliably. This is a known quality limitation, not a successful texture reconstruction. Use the original scan for visual/reference work until a UV-transfer or nearest-surface projection stage is implemented and validated. The measured dimensions/profile are useful estimates, but require comparison against a known physical measurement before metrology use.
+
+Latest output folders are intentionally git-ignored; only scripts, docs and sample input assets are versioned.

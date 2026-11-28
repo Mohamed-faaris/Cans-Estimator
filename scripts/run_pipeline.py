@@ -106,15 +106,19 @@ def bake_color(target,source,size,margin,ray,path):
  bpy.ops.object.select_all(action='DESELECT')
  for obj in source:obj.select_set(True)
  target.select_set(True);bpy.context.view_layer.objects.active=target;bpy.ops.object.bake(type='EMIT');img.filepath_raw=str(path);img.file_format='PNG';img.save()
- bsdf=nd.new('ShaderNodeBsdfPrincipled');surface=out.inputs['Surface']
+ # Use emission for deterministic inspection renders: the baked albedo must
+ # not be washed out by studio lights. A physically lit material can be added
+ # as a separate export/look-dev option later.
+ emission=nd.new('ShaderNodeEmission');surface=out.inputs['Surface']
  for link in list(surface.links):links.remove(link)
- links.new(tex.outputs['Color'],bsdf.inputs['Base Color']);links.new(bsdf.outputs[0],surface)
+ links.new(tex.outputs['Color'],emission.inputs['Color']);links.new(emission.outputs[0],surface)
+ img.pack()
  return img
 
 def setup_render(obj,outdir,name,size):
  scene=bpy.context.scene;world=bpy.data.worlds.new('CansEstimatorStudio');world.use_nodes=True;world.node_tree.nodes['Background'].inputs['Color'].default_value=(.12,.14,.18,1);world.node_tree.nodes['Background'].inputs['Strength'].default_value=.5;scene.world=world
  corners=[obj.matrix_world@Vector(c) for c in obj.bound_box];lo=Vector(tuple(min(p[i] for p in corners) for i in range(3)));hi=Vector(tuple(max(p[i] for p in corners) for i in range(3)));center=(lo+hi)/2;radius=max((hi-lo).x,(hi-lo).y,(hi-lo).z)*.85
- for label,offset,power in [('Key',(2,-3,2),1400),('Fill',(-2,-2,.4),750),('Rim',(1,2,2),1000)]:
+ for label,offset,power in [('Key',(2,-3,2),500),('Fill',(-2,-2,.4),250),('Rim',(1,2,2),350)]:
   data=bpy.data.lights.new(label,'AREA');lamp=bpy.data.objects.new(label,data);bpy.context.collection.objects.link(lamp);lamp.location=center+Vector(offset)*radius;data.energy=power;data.shape='DISK';data.size=radius*1.6;lamp.rotation_euler=(center-lamp.location).to_track_quat('-Z','Y').to_euler()
  camera_data=bpy.data.cameras.new('ProductCamera');camera=bpy.data.objects.new('ProductCamera',camera_data);bpy.context.collection.objects.link(camera);scene.camera=camera;camera_data.type='ORTHO';camera_data.ortho_scale=radius*3.6;scene.render.engine='CYCLES';scene.cycles.samples=20;scene.render.resolution_x=size;scene.render.resolution_y=size;scene.render.resolution_percentage=100;scene.view_settings.view_transform='AgX';views={'front':(0,-4,0),'back':(0,4,0),'left':(-4,0,0),'right':(4,0,0),'top':(0,-3,3.5),'bottom':(0,-3,-3.5),'perspective':(2,-3,1.8)};paths=[]
  for label,offset in views.items():camera.location=center+Vector(offset)*radius;camera.rotation_euler=(center-camera.location).to_track_quat('-Z','Y').to_euler();file=outdir/f'{name}_{label}.png';scene.render.filepath=str(file);bpy.ops.render.render(write_still=True);paths.append(file)

@@ -69,7 +69,7 @@ def main():
  radius=max(extent)*.85
  for label,offset,power,scale in [('Key',(2,-3,2),1200,1.8),('Fill',(-2,-2,.5),650,2.0),('Rim',(1,2,2),900,1.6)]:
   ld=bpy.data.lights.new(label,'AREA');lamp=bpy.data.objects.new(label,ld);bpy.context.collection.objects.link(lamp);lamp.location=center+Vector(offset)*radius;ld.energy=power;ld.shape='DISK';ld.size=radius*scale;lamp.rotation_euler=(center-lamp.location).to_track_quat('-Z','Y').to_euler()
- cd=bpy.data.cameras.new('InspectionCamera');cam=bpy.data.objects.new('InspectionCamera',cd);bpy.context.collection.objects.link(cam);bpy.context.scene.camera=cam;cd.type='ORTHO';cd.ortho_scale=max(extent)*1.75
+ cd=bpy.data.cameras.new('InspectionCamera');cam=bpy.data.objects.new('InspectionCamera',cd);bpy.context.collection.objects.link(cam);bpy.context.scene.camera=cam;cd.type='ORTHO';cd.ortho_scale=max(extent)*2.6
  sc=bpy.context.scene;sc.render.engine='CYCLES';sc.cycles.samples=32;sc.render.resolution_x=a.size;sc.render.resolution_y=a.size;sc.render.resolution_percentage=100;sc.view_settings.view_transform='Standard';sc.view_settings.look='Medium High Contrast';sc.view_settings.exposure=0;sc.view_settings.gamma=1
  views={'front':(0,-3.2,0),'back':(0,3.2,0),'left':(-3.2,0,0),'right':(3.2,0,0),'top':(0,-2.5,3.2),'bottom':(0,-2.5,-3.2),'perspective':(2.0,-3.2,1.8)};paths=[]
  for label,offset in views.items():
