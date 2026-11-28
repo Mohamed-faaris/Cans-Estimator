@@ -20,6 +20,7 @@ def cli():
     parser.add_argument("--name", default="can")
     parser.add_argument("--axis", choices=["auto", "x", "y", "z"], default="auto")
     parser.add_argument("--segments", type=int, default=256)
+    parser.add_argument("--profile-rows", type=int, default=76)
     parser.add_argument("--texture-size", type=int, default=2048)
     parser.add_argument("--render-size", type=int, default=700)
     return parser.parse_args(argv)
@@ -225,77 +226,209 @@ def bake_shell_texture(obj, source_image, original_uv_name, z0, z1,
     return target, valid_ratio
 
 
-def build_one_cylinder(name, radius, top_radius, z0, z1, segments):
-    """One closed cylinder mesh with a textured central lid and a flat aluminum rim/base."""
-    vertices, faces = [], []
-    # Bottom outer ring, top outer shell ring, and smaller measured lid ring.
-    for z, r in ((z0, radius), (z1, radius), (z1, top_radius)):
-        for i in range(segments):
-            angle = 2*math.pi*i/segments
-            vertices.append((r*math.cos(angle), r*math.sin(angle), z))
-    bottom_center = len(vertices)
-    vertices.append((0.0, 0.0, z0))
-    top_center = len(vertices)
-    vertices.append((0.0, 0.0, z1))
+def _quantile(values, q):
+    values = sorted(values)
+    if not values:
+        raise RuntimeError("Cannot estimate a can profile from an empty sample")
+    return values[min(len(values)-1, max(0, int(round(q*(len(values)-1)))))]
 
-    # Outer shell.
+
+def measure_bottom_radius(source, z0, quantile=0.50):
+    """Measure the recessed bottom footprint from downward-facing scan triangles."""
+    mesh = source.data
+    mesh.calc_loop_triangles()
+    samples = []
+    for tri in mesh.loop_triangles:
+        a, b, c = (mesh.vertices[i].co for i in tri.vertices)
+        normal = (b-a).cross(c-a)
+        if normal.length < 1e-12:
+            continue
+        normal.normalize()
+        center_z = (a.z+b.z+c.z)/3.0
+        if normal.z < -0.50 and center_z <= z0 + 0.012:
+            for point in (a, b, c):
+                samples.append(math.hypot(point.x, point.y))
+    if len(samples) < 30:
+        raise RuntimeError(f"Insufficient bottom scan surface samples: {len(samples)}")
+    return _quantile(samples, quantile), len(samples)
+
+
+def measure_sidewall_profile(source, z0, z1, bottom_radius, top_radius, row_count=76):
+    """
+    Estimate an axisymmetric radius profile from side-facing scan triangles.
+    Per-height robust quantiles suppress dents/outliers; smoothing removes scan noise.
+    The measured bottom and top end radii close the profile.
+    """
+    mesh = source.data
+    mesh.calc_loop_triangles()
+    side_samples = []
+    for tri in mesh.loop_triangles:
+        ids = tri.vertices
+        a, b, c = (mesh.vertices[i].co for i in ids)
+        normal = (b-a).cross(c-a)
+        if normal.length < 1e-12:
+            continue
+        normal.normalize()
+        # Reject horizontal top/bottom cap surfaces and retain the cylindrical wall.
+        if abs(normal.z) >= 0.60:
+            continue
+        for index in ids:
+            point = mesh.vertices[index].co
+            side_samples.append((point.z, math.hypot(point.x, point.y)))
+
+    if len(side_samples) < 500:
+        raise RuntimeError("Insufficient sidewall samples for a profile model")
+
+    # The lowermost 2.5 mm and uppermost 1.6 mm are end transitions.
+    body_z0 = z0 + 0.0025
+    body_z1 = z1 - 0.0016
+    if body_z1 <= body_z0:
+        raise RuntimeError("Invalid measured end-transition range")
+    step = (body_z1-body_z0)/max(8, row_count-2)
+    raw_z = [body_z0 + i*step for i in range(max(8, row_count-2))]
+    radii = []
+    for z in raw_z:
+        local = [radius for sample_z, radius in side_samples
+                 if abs(sample_z-z) <= max(0.00115, step*0.72)]
+        if len(local) < 12:
+            local = [radius for sample_z, radius in side_samples
+                     if abs(sample_z-z) <= max(0.0025, step*1.35)]
+        if len(local) < 8:
+            radii.append(None)
+        else:
+            # q60 traces the outer can silhouette without allowing isolated scan spikes
+            radii.append(_quantile(local, 0.60))
+
+    valid = [i for i, value in enumerate(radii) if value is not None]
+    if len(valid) < len(radii)*0.70:
+        raise RuntimeError("Too many empty height bands in the can scan profile")
+    for i, value in enumerate(radii):
+        if value is None:
+            nearest = min(valid, key=lambda j: abs(j-i))
+            radii[i] = radii[nearest]
+
+    # Median filter followed by a light moving average. Keep real end tapers.
+    filtered = []
+    for i in range(len(radii)):
+        window = sorted(radii[max(0, i-2):min(len(radii), i+3)])
+        filtered.append(window[len(window)//2])
+    smoothed = []
+    for i in range(len(filtered)):
+        left = filtered[max(0, i-1)]
+        mid = filtered[i]
+        right = filtered[min(len(filtered)-1, i+1)]
+        smoothed.append(0.25*left + 0.50*mid + 0.25*right)
+
+    # Join the body profile to the measured bottom footprint and scanned top lid.
+    profile = [(z0, bottom_radius)]
+    profile.extend(zip(raw_z, smoothed))
+    profile.append((z1, top_radius))
+
+    # Avoid duplicate heights and retain a strictly increasing lathe profile.
+    clean = []
+    for z, radius in profile:
+        if clean and z <= clean[-1][0] + 1e-7:
+            continue
+        clean.append((float(z), float(radius)))
+
+    middle = [radius for z, radius in clean
+              if z0 + 0.25*(z1-z0) <= z <= z0 + 0.72*(z1-z0)]
+    nominal_radius = sorted(middle)[len(middle)//2]
+    return clean, nominal_radius, len(side_samples)
+
+
+def build_profile_can(name, profile, segments):
+    """Create one closed rotational mesh with measured bottom and lid tapers."""
+    vertices = []
+    for z, radius in profile:
+        for i in range(segments):
+            angle = 2.0*math.pi*i/segments
+            vertices.append((radius*math.cos(angle), radius*math.sin(angle), z))
+
+    bottom_center = len(vertices)
+    vertices.append((0.0, 0.0, profile[0][0]))
+    top_center = len(vertices)
+    vertices.append((0.0, 0.0, profile[-1][0]))
+
+    faces = []
+    face_materials = []
+    for row in range(len(profile)-1):
+        for i in range(segments):
+            j = (i+1) % segments
+            a = row*segments+i
+            b = row*segments+j
+            c = (row+1)*segments+j
+            d = (row+1)*segments+i
+            faces.append((a,b,c,d))
+            # Bottom and top formed transition bands are bare aluminum.
+            face_materials.append(1 if row == 0 or row == len(profile)-2 else 0)
+
+    side_face_count = len(faces)
+    top_face_start = side_face_count
     for i in range(segments):
         j = (i+1) % segments
-        faces.append((i, j, segments+j, segments+i))
-    # Flat aluminum shoulder/rim between body radius and scanned lid radius.
-    for i in range(segments):
-        j = (i+1) % segments
-        faces.append((segments+i, segments+j, 2*segments+j, 2*segments+i))
-    # Textured top lid fan.
-    for i in range(segments):
-        j = (i+1) % segments
-        faces.append((top_center, 2*segments+i, 2*segments+j))
-    # Flat aluminum bottom.
+        faces.append((top_center, (len(profile)-1)*segments+i,
+                      (len(profile)-1)*segments+j))
+        face_materials.append(2)
+
+    bottom_face_start = len(faces)
     for i in range(segments):
         j = (i+1) % segments
         faces.append((bottom_center, j, i))
+        face_materials.append(1)
 
-    mesh = bpy.data.meshes.new(name+"_mesh")
+    mesh = bpy.data.meshes.new(name+"_profile_mesh")
     mesh.from_pydata(vertices, [], faces)
     mesh.update()
     obj = bpy.data.objects.new(name, mesh)
     bpy.context.collection.objects.link(obj)
     uv_layer = mesh.uv_layers.new(name="CanUV")
+
     for poly in mesh.polygons:
-        if poly.index < segments:
-            i = poly.index
-            coords = [(i/segments, 0), ((i+1)/segments, 0),
-                      ((i+1)/segments, 1), (i/segments, 1)]
+        for li in poly.loop_indices:
+            uv_layer.data[li].uv = (0.5, 0.5)
+        poly.material_index = face_materials[poly.index]
+        if poly.index < side_face_count:
+            row = poly.index // segments
+            column = poly.index % segments
+            z0_row = profile[row][0]
+            z1_row = profile[row+1][0]
+            coords = [
+                (column/segments, (z0_row-profile[0][0])/(profile[-1][0]-profile[0][0])),
+                ((column+1)/segments, (z0_row-profile[0][0])/(profile[-1][0]-profile[0][0])),
+                ((column+1)/segments, (z1_row-profile[0][0])/(profile[-1][0]-profile[0][0])),
+                (column/segments, (z1_row-profile[0][0])/(profile[-1][0]-profile[0][0]))
+            ]
             for li, uv in zip(poly.loop_indices, coords):
                 uv_layer.data[li].uv = uv
-            poly.material_index = 0
             poly.use_smooth = True
-        elif poly.index < 2*segments:
-            for li in poly.loop_indices:
-                uv_layer.data[li].uv = (0.5, 0.5)
-            poly.material_index = 1
-            poly.use_smooth = False
-        elif poly.index < 3*segments:
+        elif top_face_start <= poly.index < bottom_face_start:
             for li in poly.loop_indices:
                 co = mesh.vertices[mesh.loops[li].vertex_index].co
-                uv_layer.data[li].uv = (0.5 + co.x/(2*top_radius),
-                                         0.5 + co.y/(2*top_radius))
-            poly.material_index = 2
+                radius = profile[-1][1]
+                uv_layer.data[li].uv = (0.5+co.x/(2*radius),
+                                        0.5+co.y/(2*radius))
             poly.use_smooth = False
         else:
-            for li in poly.loop_indices:
-                uv_layer.data[li].uv = (0.5, 0.5)
-            poly.material_index = 1
             poly.use_smooth = False
 
-    obj["shape"] = "single_closed_cylinder"
-    obj["diameter_mm"] = radius*2000
+    z0, bottom_radius = profile[0]
+    z1, lid_radius = profile[-1]
+    radial_values = [radius for _, radius in profile]
+    obj["shape"] = "single_closed_rotational_profile"
     obj["height_mm"] = (z1-z0)*1000
-    obj["top_lid_diameter_mm"] = top_radius*2000
-    obj["sidewall_face_count"] = segments
-    obj["top_rim_face_count"] = segments
-    obj["top_lid_face_count"] = segments
-    obj["bottom_face_count"] = segments
+    obj["nominal_body_diameter_mm"] = 2*sum(
+        radius for z, radius in profile
+        if z0+0.25*(z1-z0) <= z <= z0+0.72*(z1-z0)
+    )/max(1, sum(1 for z, _ in profile if z0+0.25*(z1-z0) <= z <= z0+0.72*(z1-z0)))*1000
+    obj["bottom_foot_diameter_mm"] = bottom_radius*2000
+    obj["top_lid_diameter_mm"] = lid_radius*2000
+    obj["max_profile_diameter_mm"] = max(radial_values)*2000
+    obj["profile_ring_count"] = len(profile)
+    obj["sidewall_face_count"] = side_face_count
+    obj["top_face_start"] = top_face_start
+    obj["bottom_face_start"] = bottom_face_start
+    obj["segments"] = segments
     return obj
 
 
@@ -514,16 +647,19 @@ def assign_final_materials(obj, baked_image, top_lid_image):
     obj.data.materials.append(top)
     # Blender resets polygon material_index to zero when material slots are cleared.
     # Restore the intended regions only after all three slots exist.
-    segments = int(obj["sidewall_face_count"])
+    side_face_count = int(obj["sidewall_face_count"])
+    top_face_start = int(obj["top_face_start"])
+    bottom_face_start = int(obj["bottom_face_start"])
+    segments = int(obj["segments"])
+    profile_rows = int(obj["profile_ring_count"])
     for poly in obj.data.polygons:
-        if poly.index < segments:
-            poly.material_index = 0              # textured outer shell
-        elif poly.index < 2*segments:
-            poly.material_index = 1              # flat aluminum shoulder/rim
-        elif poly.index < 3*segments:
-            poly.material_index = 2              # original scanned top-lid texture
+        if poly.index < side_face_count:
+            row = poly.index // segments
+            poly.material_index = 1 if row == 0 or row == profile_rows-2 else 0
+        elif poly.index < bottom_face_start:
+            poly.material_index = 2
         else:
-            poly.material_index = 1              # flat aluminum bottom
+            poly.material_index = 1
     top_lid_image.pack()
 
 
@@ -616,24 +752,38 @@ def main():
         source, source_image, original_uv_name, z0, z1,
         args.texture_size, dominant, texture_path)
 
-    target = build_one_cylinder(args.name, radius, top_radius, z0, z1, args.segments)
+    bottom_radius, bottom_samples = measure_bottom_radius(source, z0)
+    profile, nominal_radius, profile_samples = measure_sidewall_profile(
+        source, z0, z1, bottom_radius, top_radius, args.profile_rows)
+    target = build_profile_can(args.name, profile, args.segments)
     assign_final_materials(target, baked_image, top_image)
     bpy.data.objects.remove(source, do_unlink=True)
 
     render_paths = render_views(target, renders, args.name, args.render_size)
     report = {
-        "shape": "one closed cylinder",
+        "shape": "one closed rotational profile with measured top and bottom taper",
         "source_dimensions_mm_xyz": [v*1000 for v in bounds],
         "can_height_mm": (z1-z0)*1000,
-        "can_diameter_mm": radius*2000,
+        "can_diameter_mm": nominal_radius*2000,
+        "nominal_body_diameter_mm": nominal_radius*2000,
+        "bottom_foot_diameter_mm": bottom_radius*2000,
         "top_lid_diameter_mm": top_radius*2000,
+        "maximum_profile_diameter_mm": max(r for _,r in profile)*2000,
+        "profile_ring_count": len(profile),
+        "profile_source_samples": profile_samples,
+        "bottom_surface_samples": bottom_samples,
+        "profile_measurements_mm": [
+            {"height_from_bottom_mm": (z-z0)*1000, "radius_mm": r*1000,
+             "diameter_mm": r*2000} for z,r in profile
+        ],
         "top_lid_texture_coverage": top_coverage,
         "top_lid_texture_method": "direct orthographic render of source scan using original UV image",
         "top_lid_textured_pixels": top_valid_pixels,
         "top_lid_tested_pixels": top_tested_pixels,
         "top_lid_texture_size": [top_image.size[0],top_image.size[1]],
         "top_lid_texture_file": top_texture_path.name,
-        "diameter_method": "mean of measured source X/Y extents",
+        "diameter_method": "median of robust sidewall radial profile through central body height",
+        "profile_method": "side-facing scan triangles, per-height q60 radius, median/moving-average smoothing; bottom and top end radii measured from scan cap surfaces",
         "dominant_shell_colour_linear_rgb": [float(x) for x in dominant],
         "dominant_colour_samples": dominant_samples,
         "baked_texture_valid_ratio_before_fill": valid_ratio,
@@ -641,6 +791,7 @@ def main():
         "mesh_objects": 1,
         "mesh_vertices": len(target.data.vertices),
         "mesh_faces": len(target.data.polygons),
+        "mesh_profile": "single lathed mesh with rings from scan-derived radius samples",
         "cap_material": "source scan lid texture on measured top panel; flat aluminum on outer rim and bottom, and only on top pixels with no source hit",
         "render_files": [str(path.relative_to(out)) for path in render_paths]
     }
@@ -651,7 +802,7 @@ def main():
     bpy.ops.wm.save_as_mainfile(filepath=str(out/f"{args.name}.blend"))
     bpy.ops.export_scene.gltf(filepath=str(out/f"{args.name}.glb"),
                               export_format="GLB", use_selection=True)
-    print("SIMPLE_CYLINDER_OK "+json.dumps(report))
+    print("PROFILE_CAN_OK "+json.dumps(report))
 
 
 if __name__ == "__main__":
