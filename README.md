@@ -102,3 +102,10 @@ For textured OBJ inputs, the cylindrical target uses direct nearest-surface UV p
 5. Assign projected UVs to the target and reuse the original base-colour image.
 
 The run reports UV coverage, maximum projection distance and mean projection distance. This avoids bake-ray misses for the sample. The 2026-11-28 Coca-Cola sample run reported 100% vertex coverage, 0.825 mm mean distance and 5.51 mm maximum distance. The projected texture was visually inspected in front and perspective renders and preserves the label far better than the previous bake. Some local distortion remains because the target is rotationally symmetric while the scan contains dents and surface irregularities. The PLY/vertex-colour path still uses emission baking and requires its own validation.
+
+## Inspection render fixes (2026-11-28)
+
+- Re-rendered all seven views and regenerated `output/inspection-renders/contact_sheet.jpg`.
+- Corrected camera framing so the complete can remains inside each view.
+- The imported OBJ is Y-up via its object transform; bottom-cap classification now runs after transforming the geometry into the normalized Z-up frame. This prevents incorrectly classifying sidewall triangles as cap faces.
+- Replaced the untextured/dark bottom end-cap appearance with a neutral aluminum inspection material. This is a visualization fallback only; it does not alter the source OBJ or the texture-projection pipeline.
