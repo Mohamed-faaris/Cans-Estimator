@@ -120,3 +120,26 @@ Latest validated estimate:
 - output/estimated-final/estimated_contact_sheet.jpg
 - 192 bottom-cap triangles + 192 top-cap triangles (384 end-cap faces)
 - 100% sidewall UV projection coverage
+
+## Scan-sized can-end model (2026-11-28)
+
+The final estimated model uses the imported scan's measured dimensions rather than a generic 330 ml can preset:
+- Source scan bounding dimensions: 60.400 x 59.776 x 134.577 mm (X x Y x Z in the imported Blender coordinate frame).
+- Measured top lid diameter from the upper end band: 51.637 mm (197 scan vertices).
+- Measured bottom base diameter from the lower end band: 51.989 mm (9 scan vertices; lower confidence because the scan has sparse samples at the base).
+
+The rotational body retains the scan-derived axial profile. The top end is a formed aluminum lid with rolled seam, countersink bead, scored tear panel, raised pull tab and rivet. The bottom is a recessed base with a rolled chime and inner foot ring. Top and bottom details are generated inside the source scan's measured height envelope.
+
+The label texture is projected only onto the sidewall. The upper shoulder and lower chime bands are assigned bare aluminum instead of projecting the red label onto the ends. The top/bottom cap closeups are rendered separately for inspection.
+
+## Current final run
+
+All older experiment folders under output/ have been removed. The only retained run is:
+- output/final/scanned_can.blend
+- output/final/scanned_can.glb
+- output/final/scanned_can_source_texture.png
+- output/final/measurements.json
+- output/final/estimated_contact_sheet.jpg
+- output/final/renders/ with seven overall views plus top/bottom cap closeups
+
+Convenience contact-sheet path: output/estimated_contact_sheet.jpg.

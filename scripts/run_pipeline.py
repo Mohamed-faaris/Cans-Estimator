@@ -64,7 +64,6 @@ def make_profile(points,n):
  for i in range(n):
   sample=sorted(medians[max(0,i-2):min(n,i+3)]);smooth.append(sample[len(sample)//2])
  mid=sorted(smooth[int(.2*n):int(.8*n)]);nominal=mid[len(mid)//2]
- smooth=[min(max(r,nominal*.90),nominal*1.10) for r in smooth]
  return z0,z1,smooth,nominal,medians
 
 def create_cylindrical_target(name,z0,z1,radii,segments,inset):
@@ -73,34 +72,22 @@ def create_cylindrical_target(name,z0,z1,radii,segments,inset):
   radius=max(.0001,r0-inset);z=z0+(z1-z0)*j/(rows-1)
   for i in range(segments):
    theta=2*math.pi*i/segments;verts.append((radius*math.cos(theta),radius*math.sin(theta),z))
- side_vertex_count=len(verts)
- bottom_center=len(verts);verts.append((0.0,0.0,z0))
- top_center=len(verts);verts.append((0.0,0.0,z1))
  for j in range(rows-1):
   for i in range(segments):
-   a=j*segments+i;b=j*segments+(i+1)%segments;faces.append((a,b,b+segments,a+segments))
- # Flat, closed end caps: bottom faces point down, top faces point up.
- for i in range(segments):
-  a=i;b=(i+1)%segments;faces.append((bottom_center,b,a))
- top_ring=(rows-1)*segments
- for i in range(segments):
-  a=top_ring+i;b=top_ring+(i+1)%segments;faces.append((top_center,a,b))
+   aa=j*segments+i;bb=j*segments+(i+1)%segments
+   faces.append((aa,bb,bb+segments,aa+segments))
  mesh=bpy.data.meshes.new(name+'_mesh');mesh.from_pydata(verts,[],faces);mesh.update()
  obj=bpy.data.objects.new(name,mesh);bpy.context.collection.objects.link(obj)
  uv=mesh.uv_layers.new(name='CylindricalUV')
- side_face_count=(rows-1)*segments
  for face in mesh.polygons:
-  if face.index < side_face_count:
-   j=face.index//segments;i=face.index%segments
-   coords=[(i/segments,j/(rows-1)),((i+1)/segments,j/(rows-1)),((i+1)/segments,(j+1)/(rows-1)),(i/segments,(j+1)/(rows-1))]
-   for li,c in zip(face.loop_indices,coords):uv.data[li].uv=c
-   face.use_smooth=True
-  else:
-   for li in face.loop_indices:uv.data[li].uv=(0.5,0.5)
-   face.material_index=1
- obj['sidewall_vertex_count']=side_vertex_count
- obj['sidewall_face_count']=side_face_count
+  j=face.index//segments;i=face.index%segments
+  coords=[(i/segments,j/(rows-1)),((i+1)/segments,j/(rows-1)),
+          ((i+1)/segments,(j+1)/(rows-1)),(i/segments,(j+1)/(rows-1))]
+  for li,c in zip(face.loop_indices,coords):uv.data[li].uv=c
+  face.use_smooth=True
+ obj['sidewall_face_count']=len(mesh.polygons)
  return obj
+
 
 def source_basecolor_image(items):
     for obj in items:
@@ -164,38 +151,171 @@ def project_source_uv(target, source, max_distance=0.012):
     coverage = 1.0 - misses / max(1, sidewall_vertex_count)
     return coverage, (max(distances) if distances else None), (sum(distances)/len(distances) if distances else None)
 
-def assign_projected_texture(target, image):
-    material = bpy.data.materials.new('Projected_Scan_BaseColor')
-    material.use_nodes = True
-    nodes, links = material.node_tree.nodes, material.node_tree.links
+def assign_projected_texture(target, image, z0, z1):
+    material=bpy.data.materials.new('Projected_Scan_BaseColor')
+    material.use_nodes=True
+    nodes,links=material.node_tree.nodes,material.node_tree.links
     nodes.clear()
-    tex = nodes.new('ShaderNodeTexImage'); tex.image = image; tex.interpolation = 'Linear'
-    tex.extension = 'REPEAT'
-    emission = nodes.new('ShaderNodeEmission')
-    output = nodes.new('ShaderNodeOutputMaterial')
-    links.new(tex.outputs['Color'], emission.inputs['Color'])
-    links.new(emission.outputs[0], output.inputs['Surface'])
-    target.data.materials.clear(); target.data.materials.append(material)
-    # Flat aluminum top and bottom end caps, matching the scan inspection cap.
-    aluminum = bpy.data.materials.new('Flat_Aluminum_EndCaps')
-    aluminum.diffuse_color = (0.34, 0.36, 0.39, 1.0)
-    aluminum.use_nodes = True
-    cap_nodes, cap_links = aluminum.node_tree.nodes, aluminum.node_tree.links
-    cap_nodes.clear()
-    color = cap_nodes.new('ShaderNodeRGB')
-    color.outputs[0].default_value = (0.34, 0.36, 0.39, 1.0)
-    emission = cap_nodes.new('ShaderNodeEmission')
-    cap_output = cap_nodes.new('ShaderNodeOutputMaterial')
-    cap_links.new(color.outputs[0], emission.inputs['Color'])
-    cap_links.new(emission.outputs[0], cap_output.inputs['Surface'])
-    target.data.materials.append(aluminum)
-    # Clearing material slots resets polygon indices to zero; restore cap
-    # assignments only after both slots exist.
-    sidewall_face_count = int(target.get('sidewall_face_count', len(target.data.polygons)))
-    for poly in target.data.polygons[sidewall_face_count:]:
-        poly.material_index = 1
-        poly.use_smooth = False
+    tex=nodes.new('ShaderNodeTexImage');tex.image=image;tex.interpolation='Linear';tex.extension='REPEAT'
+    emission=nodes.new('ShaderNodeEmission')
+    output=nodes.new('ShaderNodeOutputMaterial')
+    links.new(tex.outputs['Color'],emission.inputs['Color'])
+    links.new(emission.outputs[0],output.inputs['Surface'])
+    target.data.materials.clear();target.data.materials.append(material)
+    # Bare aluminum shoulder and base skirt: hard material assignment is robust
+    # and avoids carrying label texels over the formed can ends.
+    bare=_metal_material('Bare_Aluminum_Shoulder_And_Chime',(0.36,0.39,0.42,1),0.08,0.62)
+    target.data.materials.append(bare)
+    for poly in target.data.polygons:
+        if poly.center.z >= z1-0.0045 or poly.center.z <= z0+0.0018:
+            poly.material_index=1
     image.pack()
+
+def _metal_material(name, color=(0.42,0.44,0.47,1.0), metallic=0.12, roughness=0.58):
+    mat=bpy.data.materials.new(name)
+    mat.diffuse_color=color
+    mat.use_nodes=True
+    nodes,links=mat.node_tree.nodes,mat.node_tree.links
+    nodes.clear()
+    shader=nodes.new("ShaderNodeBsdfPrincipled")
+    shader.inputs["Base Color"].default_value=color
+    shader.inputs["Metallic"].default_value=metallic
+    shader.inputs["Roughness"].default_value=roughness
+    output=nodes.new("ShaderNodeOutputMaterial")
+    links.new(shader.outputs["BSDF"],output.inputs["Surface"])
+    return mat
+
+def _lathe_end(name, profile, segments, material, reverse=False):
+    vertices=[]; rings=[]; faces=[]
+    for radius,z in profile:
+        if radius<=1e-9:
+            rings.append([len(vertices)]);vertices.append((0,0,z))
+        else:
+            ring=[]
+            for i in range(segments):
+                theta=2*math.pi*i/segments
+                ring.append(len(vertices))
+                vertices.append((radius*math.cos(theta),radius*math.sin(theta),z))
+            rings.append(ring)
+    for k in range(len(rings)-1):
+        outer,inner=rings[k],rings[k+1]
+        for i in range(segments):
+            j=(i+1)%segments
+            face=(outer[i],outer[j],inner[j],inner[i]) if len(inner)>1 else (outer[i],outer[j],inner[0])
+            faces.append(tuple(reversed(face)) if reverse else face)
+    mesh=bpy.data.meshes.new(name+"_mesh");mesh.from_pydata(vertices,[],faces);mesh.update()
+    obj=bpy.data.objects.new(name,mesh);bpy.context.collection.objects.link(obj)
+    obj.data.materials.append(material)
+    import bmesh
+    bm=bmesh.new();bm.from_mesh(mesh);bmesh.ops.recalc_face_normals(bm,faces=bm.faces);bm.to_mesh(mesh);bm.free()
+    for poly in mesh.polygons:poly.use_smooth=True
+    obj["cans_estimator_part"]="metal_end"
+    return obj
+
+def _torus(name, radius, tube, z, material):
+    bpy.ops.mesh.primitive_torus_add(major_segments=128,minor_segments=16,
+        major_radius=radius,minor_radius=tube,location=(0,0,z))
+    obj=bpy.context.object;obj.name=name;obj.data.materials.append(material)
+    for poly in obj.data.polygons:poly.use_smooth=True
+    obj["cans_estimator_part"]="metal_end_detail"
+    return obj
+
+def _ellipse_curve(name, cy, rx, ry, z, material, width):
+    curve=bpy.data.curves.new(name+"_curve","CURVE")
+    curve.dimensions="3D";curve.resolution_u=2
+    spline=curve.splines.new("POLY");count=96;spline.points.add(count-1)
+    for i,pt in enumerate(spline.points):
+        t=2*math.pi*i/count
+        pt.co=(rx*math.cos(t),cy+ry*math.sin(t),z,1)
+    spline.use_cyclic_u=True;curve.bevel_depth=width;curve.bevel_resolution=3
+    obj=bpy.data.objects.new(name,curve);bpy.context.collection.objects.link(obj)
+    obj.data.materials.append(material);obj["cans_estimator_part"]="score_groove"
+    return obj
+
+def _opening_oval(name, cy, rx, ry, z, material):
+    count=96;verts=[(0,cy,z)]
+    for i in range(count):
+        t=2*math.pi*i/count
+        verts.append((rx*math.cos(t),cy+ry*math.sin(t),z))
+    faces=[(0,i+1,(i+1)%count+1) for i in range(count)]
+    mesh=bpy.data.meshes.new(name+"_mesh");mesh.from_pydata(verts,[],faces);mesh.update()
+    obj=bpy.data.objects.new(name,mesh);bpy.context.collection.objects.link(obj)
+    obj.data.materials.append(material);obj["cans_estimator_part"]="tear_opening"
+    return obj
+
+def _pull_tab(cy,z,radius,material):
+    count=96
+    ox,oy=radius*0.145,radius*0.315
+    ix,iy=radius*0.078,radius*0.205
+    z0,z1=z-0.00020,z+0.00012
+    verts=[]
+    for zz,rx,ry in [(z0,ox,oy),(z0,ix,iy),(z1,ox,oy),(z1,ix,iy)]:
+        for i in range(count):
+            t=2*math.pi*i/count
+            verts.append((rx*math.cos(t),cy+ry*math.sin(t),zz))
+    faces=[]
+    for i in range(count):
+        j=(i+1)%count
+        faces.extend([(2*count+i,2*count+j,3*count+j,3*count+i),
+                      (i,count+i,count+j,j),
+                      (i,j,2*count+j,2*count+i),
+                      (count+i,3*count+i,3*count+j,count+j)])
+    mesh=bpy.data.meshes.new("Stamped_Pull_Tab_mesh");mesh.from_pydata(verts,[],faces);mesh.update()
+    obj=bpy.data.objects.new("Stamped_Pull_Tab",mesh);bpy.context.collection.objects.link(obj)
+    obj.data.materials.append(material)
+    import bmesh
+    bm=bmesh.new();bm.from_mesh(mesh);bmesh.ops.recalc_face_normals(bm,faces=bm.faces);bm.to_mesh(mesh);bm.free()
+    for f in mesh.polygons:f.use_smooth=True
+    obj["cans_estimator_part"]="pull_tab"
+    bpy.ops.mesh.primitive_uv_sphere_add(segments=32,ring_count=12,radius=radius*0.052,
+        location=(0,cy+radius*0.245,z+0.00002))
+    rivet=bpy.context.object;rivet.name="Pull_Tab_Rivet";rivet.scale.z=0.34
+    rivet.data.materials.append(material)
+    for f in rivet.data.polygons:f.use_smooth=True
+    rivet["cans_estimator_part"]="pull_tab_rivet"
+    return [obj,rivet]
+
+def _measured_end_radius(points,z0,z1,which):
+    height=z1-z0
+    if which=="top":
+        band=max(0.0010,height*0.010)
+        values=[math.hypot(p.x,p.y) for p in points if p.z>=z1-band]
+        quantile=0.95
+    else:
+        band=max(0.0010,height*0.0075)
+        values=[math.hypot(p.x,p.y) for p in points if p.z<=z0+band]
+        quantile=0.90
+    values.sort()
+    if not values:raise RuntimeError(f"No {which} end samples found")
+    return values[round(quantile*(len(values)-1))],len(values)
+
+def add_can_end_details(z0,z1,top_radius,bottom_radius,segments):
+    parts=[]
+    metal=_metal_material("Brushed_Aluminum_End",(0.40,0.43,0.46,1),0.10,0.62)
+    tab_metal=_metal_material("Stamped_PullTab_Aluminum",(0.58,0.61,0.64,1),0.20,0.48)
+    dark=_metal_material("Aluminum_Score_Groove",(0.08,0.10,0.13,1),0.0,0.82)
+    rt,rb=top_radius,bottom_radius
+    top_profile=[
+        (rt,z1-0.00024),(rt-0.00015,z1-0.00007),
+        (rt-0.00042,z1-0.00007),(rt-0.00070,z1-0.00027),
+        (rt-0.00105,z1-0.00050),(rt-0.00145,z1-0.00067),
+        (rt-0.00210,z1-0.00077),(0.0,z1-0.00082)]
+    parts.append(_lathe_end("Top_End_Lid",top_profile,segments,metal))
+    parts.append(_torus("Top_Rolled_Double_Seam",rt-0.00024,0.00020,z1-0.00027,metal))
+    parts.append(_torus("Top_Countersink_Bead",rt-0.00105,0.000085,z1-0.00055,metal))
+    panel_z=z1-0.00069
+    parts.append(_opening_oval("Scored_Tear_Panel",-rt*0.235,rt*0.185,rt*0.265,panel_z,dark))
+    parts.append(_ellipse_curve("Tear_Score_Line",-rt*0.235,rt*0.245,rt*0.355,panel_z+0.000015,dark,0.000065))
+    parts.extend(_pull_tab(rt*0.035,z1-0.00048,rt,tab_metal))
+    bottom_profile=[
+        (rb,z0+0.00022),(rb-0.00016,z0+0.00008),
+        (rb-0.00043,z0+0.00008),(rb-0.00078,z0+0.00031),
+        (rb-0.00115,z0+0.00062),(rb-0.00190,z0+0.00098),
+        (0.0,z0+0.00125)]
+    parts.append(_lathe_end("Bottom_Recessed_Base",bottom_profile,segments,metal,reverse=True))
+    parts.append(_torus("Bottom_Rolled_Chime",rb-0.00023,0.00020,z0+0.00025,metal))
+    parts.append(_torus("Bottom_Inner_Foot_Ring",rb*0.48,0.000085,z0+0.00112,metal))
+    return parts
 
 def source_emission(items):
  mode='uv-texture'
@@ -232,22 +352,47 @@ def bake_color(target,source,size,margin,ray,path):
 def setup_render(obj,outdir,name,size):
  scene=bpy.context.scene;world=bpy.data.worlds.new('CansEstimatorStudio');world.use_nodes=True;world.node_tree.nodes['Background'].inputs['Color'].default_value=(.12,.14,.18,1);world.node_tree.nodes['Background'].inputs['Strength'].default_value=.5;scene.world=world
  corners=[obj.matrix_world@Vector(c) for c in obj.bound_box];lo=Vector(tuple(min(p[i] for p in corners) for i in range(3)));hi=Vector(tuple(max(p[i] for p in corners) for i in range(3)));center=(lo+hi)/2;radius=max((hi-lo).x,(hi-lo).y,(hi-lo).z)*.85
- for label,offset,power in [('Key',(2,-3,2),500),('Fill',(-2,-2,.4),250),('Rim',(1,2,2),350)]:
+ for label,offset,power in [('Key',(2,-3,2),38),('Fill',(-2,-2,.4),24),('Rim',(1,2,2),28),('Bottom_Fill',(0,-2,-2),42)]:
   data=bpy.data.lights.new(label,'AREA');lamp=bpy.data.objects.new(label,data);bpy.context.collection.objects.link(lamp);lamp.location=center+Vector(offset)*radius;data.energy=power;data.shape='DISK';data.size=radius*1.6;lamp.rotation_euler=(center-lamp.location).to_track_quat('-Z','Y').to_euler()
- camera_data=bpy.data.cameras.new('ProductCamera');camera=bpy.data.objects.new('ProductCamera',camera_data);bpy.context.collection.objects.link(camera);scene.camera=camera;camera_data.type='ORTHO';camera_data.ortho_scale=radius*3.6;scene.render.engine='CYCLES';scene.cycles.samples=20;scene.render.resolution_x=size;scene.render.resolution_y=size;scene.render.resolution_percentage=100;scene.view_settings.view_transform='AgX';views={'front':(0,-4,0),'back':(0,4,0),'left':(-4,0,0),'right':(4,0,0),'top':(0,-3,3.5),'bottom':(0,-3,-3.5),'perspective':(2,-3,1.8)};paths=[]
+ camera_data=bpy.data.cameras.new('ProductCamera');camera=bpy.data.objects.new('ProductCamera',camera_data);bpy.context.collection.objects.link(camera);scene.camera=camera;camera_data.type='ORTHO';camera_data.ortho_scale=radius*3.6;scene.render.engine='CYCLES';scene.cycles.samples=20;scene.render.resolution_x=size;scene.render.resolution_y=size;scene.render.resolution_percentage=100;scene.view_settings.view_transform='AgX';views={'front':(0,-4,0),'back':(0,4,0),'left':(-4,0,0),'right':(4,0,0),'top':(0,0,4.5),'bottom':(0,0,-4.5),'perspective':(2,-3,1.8)};paths=[]
  for label,offset in views.items():camera.location=center+Vector(offset)*radius;camera.rotation_euler=(center-camera.location).to_track_quat('-Z','Y').to_euler();file=outdir/f'{name}_{label}.png';scene.render.filepath=str(file);bpy.ops.render.render(write_still=True);paths.append(file)
  return paths
+
+def render_cap_closeups(outdir,name,size,z0,z1,top_radius,bottom_radius):
+    scene=bpy.context.scene
+    camera=scene.camera
+    camera.data.type='ORTHO'
+    camera.data.dof.use_dof=False
+    outputs=[]
+    for label,origin,direction,rad in [
+        ('top_cap_detail',Vector((0,0,z1)),Vector((0,0,1)),top_radius),
+        ('bottom_cap_detail',Vector((0,0,z0)),Vector((0,0,-1)),bottom_radius)]:
+        camera.location=origin+direction*0.12
+        camera.rotation_euler=(origin-camera.location).to_track_quat('-Z','Y').to_euler()
+        camera.data.ortho_scale=rad*2.45
+        scene.render.resolution_x=size;scene.render.resolution_y=size
+        path=outdir/f'{name}_{label}.png'
+        scene.render.filepath=str(path)
+        bpy.ops.render.render(write_still=True)
+        outputs.append(path)
+    return outputs
+
 
 def main():
  a=cli();source_path=Path(a.input).expanduser().resolve();out=Path(a.output).expanduser().resolve()
  if not source_path.exists():raise FileNotFoundError(source_path)
- out.mkdir(parents=True,exist_ok=True);renders_dir=out/'renders';renders_dir.mkdir(exist_ok=True);bpy.ops.object.select_all(action='SELECT');bpy.ops.object.delete(use_global=False);source=import_mesh(source_path);initial=points_world(source);axis,bounds=axis_choice(initial,a.axis);aligned=bake_import_transform(source,axis);z0,z1,radii,nominal,raw=make_profile(aligned,a.slices);source_image=source_basecolor_image(source);appearance=source_emission(source);target=create_cylindrical_target(a.name,z0,z1,radii,a.segments,a.inset)
+ out.mkdir(parents=True,exist_ok=True);renders_dir=out/'renders';renders_dir.mkdir(exist_ok=True);bpy.ops.object.select_all(action='SELECT');bpy.ops.object.delete(use_global=False);source=import_mesh(source_path);initial=points_world(source);axis,bounds=axis_choice(initial,a.axis);aligned=bake_import_transform(source,axis);z0,z1,radii,nominal,raw=make_profile(aligned,a.slices);top_radius,top_samples=_measured_end_radius(aligned,z0,z1,'top');bottom_radius,bottom_samples=_measured_end_radius(aligned,z0,z1,'bottom');source_image=source_basecolor_image(source);appearance=source_emission(source);target=create_cylindrical_target(a.name,z0,z1,radii,a.segments,a.inset);end_parts=add_can_end_details(z0,z1,top_radius,bottom_radius,a.segments)
  if source_image:
-  coverage,max_dist,mean_dist=project_source_uv(target,source,a.ray_distance);assign_projected_texture(target,source_image);source_image.filepath_raw=str(out/f'{a.name}_source_texture.png');source_image.file_format='PNG';source_image.save()
+  coverage,max_dist,mean_dist=project_source_uv(target,source,a.ray_distance);assign_projected_texture(target,source_image,z0,z1);source_image.filepath_raw=str(out/f'{a.name}_source_texture.png');source_image.file_format='PNG';source_image.save()
  elif not a.skip_bake:
   coverage,max_dist,mean_dist=0.0,None,None;bake_color(target,source,a.texture_size,a.margin,a.ray_distance,out/f'{a.name}_basecolor.png')
  else:
   coverage,max_dist,mean_dist=0.0,None,None;m=bpy.data.materials.new('PreviewMaterial');m.diffuse_color=(.5,.5,.5,1);target.data.materials.append(m)
  for obj in source:obj.hide_render=True
- paths=setup_render(target,renders_dir,a.name,a.render_size);values=sorted(v for v in raw if v is not None);report={'input':str(source_path),'appearance_source':appearance,'axis_index_xyz':axis,'input_bounds_extent_m':bounds,'estimated_height_m':z1-z0,'nominal_sidewall_radius_m':nominal,'nominal_sidewall_diameter_m':2*nominal,'radius_samples_min_m':min(values),'radius_samples_max_m':max(values),'profile_slices':a.slices,'target_vertices':len(target.data.vertices),'target_faces':len(target.data.polygons),'end_cap_faces':2*a.segments,'texture_size':a.texture_size,'uv_projection_coverage':coverage,'projection_max_distance_m':max_dist,'projection_mean_distance_m':mean_dist,'renders':[str(p.relative_to(out)) for p in paths]};(out/'measurements.json').write_text(json.dumps(report,indent=2));bpy.ops.object.select_all(action='DESELECT');target.select_set(True);bpy.context.view_layer.objects.active=target;bpy.ops.wm.save_as_mainfile(filepath=str(out/f'{a.name}.blend'));bpy.ops.export_scene.gltf(filepath=str(out/f'{a.name}.glb'),export_format='GLB',use_selection=True);print('PIPELINE_OK '+json.dumps(report))
+ paths=setup_render(target,renders_dir,a.name,a.render_size);cap_renders=render_cap_closeups(renders_dir,a.name,a.render_size,z0,z1,top_radius,bottom_radius);values=sorted(v for v in raw if v is not None);report={'input':str(source_path),'appearance_source':appearance,'axis_index_xyz':axis,'input_bounds_extent_m':bounds,'source_dimensions_mm':[v*1000 for v in bounds],'estimated_height_m':z1-z0,'nominal_sidewall_radius_m':nominal,'nominal_sidewall_diameter_m':2*nominal,'radius_samples_min_m':min(values),'radius_samples_max_m':max(values),'profile_slices':a.slices,'target_vertices':len(target.data.vertices),'target_faces':len(target.data.polygons),'end_cap_parts':len(end_parts),'measured_top_lid_diameter_mm':top_radius*2000,'measured_bottom_base_diameter_mm':bottom_radius*2000,'top_end_scan_samples':top_samples,'bottom_end_scan_samples':bottom_samples,'cap_detail_renders':[str(p.relative_to(out)) for p in cap_renders],'texture_size':a.texture_size,'uv_projection_coverage':coverage,'projection_max_distance_m':max_dist,'projection_mean_distance_m':mean_dist,'renders':[str(p.relative_to(out)) for p in paths]};(out/'measurements.json').write_text(json.dumps(report,indent=2));bpy.ops.object.select_all(action='DESELECT')
+ for obj in [target]+end_parts:obj.select_set(True)
+ bpy.context.view_layer.objects.active=target
+ bpy.ops.wm.save_as_mainfile(filepath=str(out/f'{a.name}.blend'))
+ bpy.ops.export_scene.gltf(filepath=str(out/f'{a.name}.glb'),export_format='GLB',use_selection=True)
+ print('PIPELINE_OK '+json.dumps(report))
 if __name__=='__main__':main()
