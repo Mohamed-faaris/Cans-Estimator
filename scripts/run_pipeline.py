@@ -225,24 +225,36 @@ def bake_shell_texture(obj, source_image, original_uv_name, z0, z1,
     return target, valid_ratio
 
 
-def build_one_cylinder(name, radius, z0, z1, segments):
+def build_one_cylinder(name, radius, top_radius, z0, z1, segments):
+    """One closed cylinder mesh with a textured central lid and a flat aluminum rim/base."""
     vertices, faces = [], []
-    for z in (z0, z1):
+    # Bottom outer ring, top outer shell ring, and smaller measured lid ring.
+    for z, r in ((z0, radius), (z1, radius), (z1, top_radius)):
         for i in range(segments):
             angle = 2*math.pi*i/segments
-            vertices.append((radius*math.cos(angle), radius*math.sin(angle), z))
+            vertices.append((r*math.cos(angle), r*math.sin(angle), z))
     bottom_center = len(vertices)
     vertices.append((0.0, 0.0, z0))
     top_center = len(vertices)
     vertices.append((0.0, 0.0, z1))
-    side_faces = segments
+
+    # Outer shell.
     for i in range(segments):
         j = (i+1) % segments
         faces.append((i, j, segments+j, segments+i))
+    # Flat aluminum shoulder/rim between body radius and scanned lid radius.
+    for i in range(segments):
+        j = (i+1) % segments
+        faces.append((segments+i, segments+j, 2*segments+j, 2*segments+i))
+    # Textured top lid fan.
+    for i in range(segments):
+        j = (i+1) % segments
+        faces.append((top_center, 2*segments+i, 2*segments+j))
+    # Flat aluminum bottom.
     for i in range(segments):
         j = (i+1) % segments
         faces.append((bottom_center, j, i))
-        faces.append((top_center, segments+i, segments+j))
+
     mesh = bpy.data.meshes.new(name+"_mesh")
     mesh.from_pydata(vertices, [], faces)
     mesh.update()
@@ -250,27 +262,151 @@ def build_one_cylinder(name, radius, z0, z1, segments):
     bpy.context.collection.objects.link(obj)
     uv_layer = mesh.uv_layers.new(name="CanUV")
     for poly in mesh.polygons:
-        if poly.index < side_faces:
+        if poly.index < segments:
             i = poly.index
             coords = [(i/segments, 0), ((i+1)/segments, 0),
                       ((i+1)/segments, 1), (i/segments, 1)]
             for li, uv in zip(poly.loop_indices, coords):
                 uv_layer.data[li].uv = uv
+            poly.material_index = 0
             poly.use_smooth = True
+        elif poly.index < 2*segments:
+            for li in poly.loop_indices:
+                uv_layer.data[li].uv = (0.5, 0.5)
+            poly.material_index = 1
+            poly.use_smooth = False
+        elif poly.index < 3*segments:
+            for li in poly.loop_indices:
+                co = mesh.vertices[mesh.loops[li].vertex_index].co
+                uv_layer.data[li].uv = (0.5 + co.x/(2*top_radius),
+                                         0.5 + co.y/(2*top_radius))
+            poly.material_index = 2
+            poly.use_smooth = False
         else:
             for li in poly.loop_indices:
                 uv_layer.data[li].uv = (0.5, 0.5)
             poly.material_index = 1
             poly.use_smooth = False
+
     obj["shape"] = "single_closed_cylinder"
     obj["diameter_mm"] = radius*2000
     obj["height_mm"] = (z1-z0)*1000
-    obj["sidewall_face_count"] = side_faces
-    obj["end_cap_face_count"] = 2*segments
+    obj["top_lid_diameter_mm"] = top_radius*2000
+    obj["sidewall_face_count"] = segments
+    obj["top_rim_face_count"] = segments
+    obj["top_lid_face_count"] = segments
+    obj["bottom_face_count"] = segments
     return obj
 
 
-def assign_final_materials(obj, baked_image):
+def sample_pixels_array(pixels, uv_points):
+    h, w = pixels.shape[:2]
+    uv = np.asarray(uv_points, dtype=np.float32)
+    x = (uv[:, 0] % 1.0) * w
+    y = np.clip(uv[:, 1], 0.0, 1.0) * (h-1)
+    x0 = np.floor(x).astype(np.int32) % w
+    x1 = (x0+1) % w
+    y0 = np.floor(y).astype(np.int32)
+    y1 = np.minimum(y0+1, h-1)
+    dx = (x-np.floor(x))[:, None]
+    dy = (y-np.floor(y))[:, None]
+    c00, c10 = pixels[y0,x0,:3], pixels[y0,x1,:3]
+    c01, c11 = pixels[y1,x0,:3], pixels[y1,x1,:3]
+    return ((1-dx)*(1-dy)*c00 + dx*(1-dy)*c10 +
+            (1-dx)*dy*c01 + dx*dy*c11)
+
+
+def top_lid_source_triangles(source, original_uv_name, z1):
+    mesh = source.data
+    mesh.calc_loop_triangles()
+    uv_layer = mesh.uv_layers[original_uv_name]
+    vertices = [v.co.copy() for v in mesh.vertices]
+    triangles, triangle_uvs, radii = [], [], []
+    for tri in mesh.loop_triangles:
+        a,b,c = (vertices[i] for i in tri.vertices)
+        normal=(b-a).cross(c-a)
+        if normal.length < 1e-12:
+            continue
+        normal.normalize()
+        center=(a+b+c)/3.0
+        radial=math.hypot(center.x,center.y)
+        # Only the actual top end panel, not upper sidewall/shoulder triangles.
+        if normal.z < 0.55 or center.z < z1-0.0012:
+            continue
+        triangles.append(tuple(tri.vertices))
+        triangle_uvs.append([
+            Vector((uv_layer.data[li].uv.x,uv_layer.data[li].uv.y))
+            for li in tri.loops
+        ])
+        radii.append(radial)
+    if len(triangles) < 20:
+        raise RuntimeError(f"Too few genuine top-lid triangles: {len(triangles)}")
+    sorted_r=sorted(radii)
+    top_radius=sorted_r[min(len(sorted_r)-1,int(0.99*(len(sorted_r)-1)))] + 0.00015
+    return vertices,triangles,triangle_uvs,top_radius
+
+
+def bake_top_lid_texture(source, source_image, original_uv_name, z1,
+                         top_radius, texture_size, output_path):
+    """Pixelwise transfer from the scanned top lid; only misses become aluminum."""
+    from mathutils.bvhtree import BVHTree
+    vertices,triangles,triangle_uvs,_=top_lid_source_triangles(
+        source,original_uv_name,z1)
+    tree=BVHTree.FromPolygons(vertices,triangles,all_triangles=True)
+    source_pixels=np.asarray(source_image.pixels[:],dtype=np.float32).reshape(
+        source_image.size[1],source_image.size[0],4)
+    size=texture_size
+    aluminum=np.asarray((0.52,0.55,0.59),dtype=np.float32)
+    output=np.empty((size,size,4),dtype=np.float32)
+    output[:,:,:3]=aluminum
+    output[:,:,3]=1.0
+    uv_samples=[]; pixel_indices=[]; tested=0
+    for py in range(size):
+        y=((py+0.5)/size*2.0-1.0)*top_radius
+        for px in range(size):
+            x=((px+0.5)/size*2.0-1.0)*top_radius
+            if x*x+y*y > top_radius*top_radius:
+                continue
+            tested+=1
+            query=Vector((x,y,z1+0.00025))
+            nearest,normal,tri_index,distance=tree.find_nearest(query,0.012)
+            if tri_index is None or normal.z < 0.40:
+                continue
+            tri=triangles[tri_index]
+            a,b,c=(vertices[i] for i in tri)
+            v0,v1,v2=b-a,c-a,nearest-a
+            d00,d01,d11=v0.dot(v0),v0.dot(v1),v1.dot(v1)
+            d20,d21=v2.dot(v0),v2.dot(v1)
+            denom=d00*d11-d01*d01
+            if abs(denom)<1e-16:
+                continue
+            wb=(d11*d20-d01*d21)/denom
+            wc=(d00*d21-d01*d20)/denom
+            wa=1.0-wb-wc
+            uvs=triangle_uvs[tri_index]
+            us=[uvs[0].x,uvs[1].x,uvs[2].x]
+            us[1]-=round(us[1]-us[0])
+            us[2]-=round(us[2]-us[0])
+            u=wa*us[0]+wb*us[1]+wc*us[2]
+            v=wa*uvs[0].y+wb*uvs[1].y+wc*uvs[2].y
+            uv_samples.append((u,v))
+            pixel_indices.append((py,px))
+    if uv_samples:
+        colours=sample_pixels_array(source_pixels,uv_samples)
+        for (py,px),colour in zip(pixel_indices,colours):
+            output[py,px,:3]=colour
+    coverage=len(pixel_indices)/max(1,tested)
+    image=bpy.data.images.new("Scanned_Top_Lid_Texture",
+                              width=size,height=size,alpha=True)
+    image.pixels.foreach_set(output.reshape(-1))
+    image.filepath_raw=str(output_path)
+    image.file_format="PNG"
+    image.save()
+    image.pack()
+    return image,coverage,len(pixel_indices),tested
+
+
+def assign_final_materials(obj, baked_image, top_lid_image):
     shell = bpy.data.materials.new("Outer_Shell_Baked_Texture")
     shell.use_nodes = True
     nodes, links = shell.node_tree.nodes, shell.node_tree.links
@@ -296,11 +432,37 @@ def assign_final_materials(obj, baked_image):
     cl.new(rgb.outputs[0], em.inputs["Color"])
     cl.new(em.outputs[0], out.inputs["Surface"])
 
+    top = bpy.data.materials.new("Source_Top_Lid_Texture")
+    top.use_nodes = True
+    tn, tl = top.node_tree.nodes, top.node_tree.links
+    tn.clear()
+    top_tex = tn.new("ShaderNodeTexImage")
+    top_tex.image = top_lid_image
+    top_tex.interpolation = "Linear"
+    top_tex.extension = "CLIP"
+    top_emission = tn.new("ShaderNodeEmission")
+    top_output = tn.new("ShaderNodeOutputMaterial")
+    tl.new(top_tex.outputs["Color"], top_emission.inputs["Color"])
+    tl.new(top_emission.outputs[0], top_output.inputs["Surface"])
+    top_lid_image.pack()
+
     obj.data.materials.clear()
     obj.data.materials.append(shell)
     obj.data.materials.append(aluminum)
-    for poly in obj.data.polygons[obj["sidewall_face_count"]:]:
-        poly.material_index = 1
+    obj.data.materials.append(top)
+    # Blender resets polygon material_index to zero when material slots are cleared.
+    # Restore the intended regions only after all three slots exist.
+    segments = int(obj["sidewall_face_count"])
+    for poly in obj.data.polygons:
+        if poly.index < segments:
+            poly.material_index = 0              # textured outer shell
+        elif poly.index < 2*segments:
+            poly.material_index = 1              # flat aluminum shoulder/rim
+        elif poly.index < 3*segments:
+            poly.material_index = 2              # original scanned top-lid texture
+        else:
+            poly.material_index = 1              # flat aluminum bottom
+    top_lid_image.pack()
 
 
 def render_views(obj, outdir, name, size):
@@ -371,13 +533,20 @@ def main():
     points, axis, bounds, z0, z1, radius = normalize_scan(source, args.axis)
     source_image, original_uv_name = find_source_image(source)
     dominant, dominant_samples = dominant_shell_colour(source, source_image)
+    top_vertices,top_tris,top_uvs,top_radius=top_lid_source_triangles(
+        source,original_uv_name,z1)
+    top_texture_path=out/f"{args.name}_top_lid_texture.png"
+    top_image,top_coverage,top_valid_pixels,top_tested_pixels=bake_top_lid_texture(
+        source,source_image,original_uv_name,z1,top_radius,
+        min(1024,args.texture_size),top_texture_path)
+
     texture_path = out / f"{args.name}_texture.png"
     baked_image, valid_ratio = bake_shell_texture(
         source, source_image, original_uv_name, z0, z1,
         args.texture_size, dominant, texture_path)
 
-    target = build_one_cylinder(args.name, radius, z0, z1, args.segments)
-    assign_final_materials(target, baked_image)
+    target = build_one_cylinder(args.name, radius, top_radius, z0, z1, args.segments)
+    assign_final_materials(target, baked_image, top_image)
     bpy.data.objects.remove(source, do_unlink=True)
 
     render_paths = render_views(target, renders, args.name, args.render_size)
@@ -386,6 +555,12 @@ def main():
         "source_dimensions_mm_xyz": [v*1000 for v in bounds],
         "can_height_mm": (z1-z0)*1000,
         "can_diameter_mm": radius*2000,
+        "top_lid_diameter_mm": top_radius*2000,
+        "top_lid_texture_coverage": top_coverage,
+        "top_lid_textured_pixels": top_valid_pixels,
+        "top_lid_tested_pixels": top_tested_pixels,
+        "top_lid_texture_size": [top_image.size[0],top_image.size[1]],
+        "top_lid_texture_file": top_texture_path.name,
         "diameter_method": "mean of measured source X/Y extents",
         "dominant_shell_colour_linear_rgb": [float(x) for x in dominant],
         "dominant_colour_samples": dominant_samples,
@@ -394,7 +569,7 @@ def main():
         "mesh_objects": 1,
         "mesh_vertices": len(target.data.vertices),
         "mesh_faces": len(target.data.polygons),
-        "cap_material": "flat aluminum on top and bottom faces",
+        "cap_material": "source scan lid texture on measured top panel; flat aluminum on outer rim and bottom, and only on top pixels with no source hit",
         "render_files": [str(path.relative_to(out)) for path in render_paths]
     }
     (out/"measurements.json").write_text(json.dumps(report, indent=2))

@@ -64,3 +64,17 @@ python3 scripts/make_contact_sheet.py output/final/renders \
 - Convenience contact sheet: `output/estimated_contact_sheet.jpg`
 
 Previous experiment output folders are removed when creating a new final run. The source scan under `assets/input/` is never modified.
+
+
+## Source top-lid texture (2026-11-28)
+
+The final cylinder uses the real source scan texture on the top lid. The source top is extracted from upward-facing scan triangles, then rasterized pixel-by-pixel into a planar cap texture using the original image and UVs. This avoids mapping red sidewall atlas islands onto the lid.
+
+The cap dimensions come from the upper scan geometry:
+- Body diameter: 60.088 mm
+- Overall height: 134.577 mm
+- Top lid diameter: 51.573 mm
+
+The top lid projection covered 83.8% of its circular texture area in the final sample run. Only pixels with no valid source-surface hit are filled with flat aluminum. The outer top rim and bottom remain flat aluminum. The result is still one mesh object with separate shell, aluminum and top-lid image materials.
+
+Final top texture: output/final/coca_cola_can_top_lid_texture.png.
