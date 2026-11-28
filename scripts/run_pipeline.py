@@ -73,14 +73,33 @@ def create_cylindrical_target(name,z0,z1,radii,segments,inset):
   radius=max(.0001,r0-inset);z=z0+(z1-z0)*j/(rows-1)
   for i in range(segments):
    theta=2*math.pi*i/segments;verts.append((radius*math.cos(theta),radius*math.sin(theta),z))
+ side_vertex_count=len(verts)
+ bottom_center=len(verts);verts.append((0.0,0.0,z0))
+ top_center=len(verts);verts.append((0.0,0.0,z1))
  for j in range(rows-1):
   for i in range(segments):
    a=j*segments+i;b=j*segments+(i+1)%segments;faces.append((a,b,b+segments,a+segments))
- mesh=bpy.data.meshes.new(name+'_mesh');mesh.from_pydata(verts,[],faces);mesh.update();obj=bpy.data.objects.new(name,mesh);bpy.context.collection.objects.link(obj);uv=mesh.uv_layers.new(name='CylindricalUV')
+ # Flat, closed end caps: bottom faces point down, top faces point up.
+ for i in range(segments):
+  a=i;b=(i+1)%segments;faces.append((bottom_center,b,a))
+ top_ring=(rows-1)*segments
+ for i in range(segments):
+  a=top_ring+i;b=top_ring+(i+1)%segments;faces.append((top_center,a,b))
+ mesh=bpy.data.meshes.new(name+'_mesh');mesh.from_pydata(verts,[],faces);mesh.update()
+ obj=bpy.data.objects.new(name,mesh);bpy.context.collection.objects.link(obj)
+ uv=mesh.uv_layers.new(name='CylindricalUV')
+ side_face_count=(rows-1)*segments
  for face in mesh.polygons:
-  j=face.index//segments;i=face.index%segments;coords=[(i/segments,j/(rows-1)),((i+1)/segments,j/(rows-1)),((i+1)/segments,(j+1)/(rows-1)),(i/segments,(j+1)/(rows-1))]
-  for li,c in zip(face.loop_indices,coords):uv.data[li].uv=c
-  face.use_smooth=True
+  if face.index < side_face_count:
+   j=face.index//segments;i=face.index%segments
+   coords=[(i/segments,j/(rows-1)),((i+1)/segments,j/(rows-1)),((i+1)/segments,(j+1)/(rows-1)),(i/segments,(j+1)/(rows-1))]
+   for li,c in zip(face.loop_indices,coords):uv.data[li].uv=c
+   face.use_smooth=True
+  else:
+   for li in face.loop_indices:uv.data[li].uv=(0.5,0.5)
+   face.material_index=1
+ obj['sidewall_vertex_count']=side_vertex_count
+ obj['sidewall_face_count']=side_face_count
  return obj
 
 def source_basecolor_image(items):
@@ -110,7 +129,8 @@ def project_source_uv(target, source, max_distance=0.012):
     target_mesh = target.data
     target_uv = target_mesh.uv_layers.active or target_mesh.uv_layers.new(name='ProjectedSourceUV')
     projected, misses, distances = {}, 0, []
-    for vert in target_mesh.vertices:
+    sidewall_vertex_count = int(target.get('sidewall_vertex_count', len(target_mesh.vertices)))
+    for vert in target_mesh.vertices[:sidewall_vertex_count]:
         point = target.matrix_world @ vert.co
         nearest, normal, tri_index, distance = tree.find_nearest(point, max_distance)
         if tri_index is None:
@@ -136,10 +156,12 @@ def project_source_uv(target, source, max_distance=0.012):
                      wa*uvs[0].y + wb*uvs[1].y + wc*uvs[2].y))
         projected[vert.index] = uv
         distances.append(distance)
-    for loop in target_mesh.loops:
+    sidewall_face_count = int(target.get('sidewall_face_count', len(target_mesh.polygons)))
+    sidewall_loop_count = sum(len(poly.loop_indices) for poly in target_mesh.polygons[:sidewall_face_count])
+    for loop in target_mesh.loops[:sidewall_loop_count]:
         uv = projected.get(loop.vertex_index)
         if uv is not None: target_uv.data[loop.index].uv = uv
-    coverage = 1.0 - misses / max(1, len(target_mesh.vertices))
+    coverage = 1.0 - misses / max(1, sidewall_vertex_count)
     return coverage, (max(distances) if distances else None), (sum(distances)/len(distances) if distances else None)
 
 def assign_projected_texture(target, image):
@@ -154,6 +176,25 @@ def assign_projected_texture(target, image):
     links.new(tex.outputs['Color'], emission.inputs['Color'])
     links.new(emission.outputs[0], output.inputs['Surface'])
     target.data.materials.clear(); target.data.materials.append(material)
+    # Flat aluminum top and bottom end caps, matching the scan inspection cap.
+    aluminum = bpy.data.materials.new('Flat_Aluminum_EndCaps')
+    aluminum.diffuse_color = (0.34, 0.36, 0.39, 1.0)
+    aluminum.use_nodes = True
+    cap_nodes, cap_links = aluminum.node_tree.nodes, aluminum.node_tree.links
+    cap_nodes.clear()
+    color = cap_nodes.new('ShaderNodeRGB')
+    color.outputs[0].default_value = (0.34, 0.36, 0.39, 1.0)
+    emission = cap_nodes.new('ShaderNodeEmission')
+    cap_output = cap_nodes.new('ShaderNodeOutputMaterial')
+    cap_links.new(color.outputs[0], emission.inputs['Color'])
+    cap_links.new(emission.outputs[0], cap_output.inputs['Surface'])
+    target.data.materials.append(aluminum)
+    # Clearing material slots resets polygon indices to zero; restore cap
+    # assignments only after both slots exist.
+    sidewall_face_count = int(target.get('sidewall_face_count', len(target.data.polygons)))
+    for poly in target.data.polygons[sidewall_face_count:]:
+        poly.material_index = 1
+        poly.use_smooth = False
     image.pack()
 
 def source_emission(items):
@@ -208,5 +249,5 @@ def main():
  else:
   coverage,max_dist,mean_dist=0.0,None,None;m=bpy.data.materials.new('PreviewMaterial');m.diffuse_color=(.5,.5,.5,1);target.data.materials.append(m)
  for obj in source:obj.hide_render=True
- paths=setup_render(target,renders_dir,a.name,a.render_size);values=sorted(v for v in raw if v is not None);report={'input':str(source_path),'appearance_source':appearance,'axis_index_xyz':axis,'input_bounds_extent_m':bounds,'estimated_height_m':z1-z0,'nominal_sidewall_radius_m':nominal,'nominal_sidewall_diameter_m':2*nominal,'radius_samples_min_m':min(values),'radius_samples_max_m':max(values),'profile_slices':a.slices,'target_vertices':len(target.data.vertices),'target_faces':len(target.data.polygons),'texture_size':a.texture_size,'uv_projection_coverage':coverage,'projection_max_distance_m':max_dist,'projection_mean_distance_m':mean_dist,'renders':[str(p.relative_to(out)) for p in paths]};(out/'measurements.json').write_text(json.dumps(report,indent=2));bpy.ops.object.select_all(action='DESELECT');target.select_set(True);bpy.context.view_layer.objects.active=target;bpy.ops.wm.save_as_mainfile(filepath=str(out/f'{a.name}.blend'));bpy.ops.export_scene.gltf(filepath=str(out/f'{a.name}.glb'),export_format='GLB',use_selection=True);print('PIPELINE_OK '+json.dumps(report))
+ paths=setup_render(target,renders_dir,a.name,a.render_size);values=sorted(v for v in raw if v is not None);report={'input':str(source_path),'appearance_source':appearance,'axis_index_xyz':axis,'input_bounds_extent_m':bounds,'estimated_height_m':z1-z0,'nominal_sidewall_radius_m':nominal,'nominal_sidewall_diameter_m':2*nominal,'radius_samples_min_m':min(values),'radius_samples_max_m':max(values),'profile_slices':a.slices,'target_vertices':len(target.data.vertices),'target_faces':len(target.data.polygons),'end_cap_faces':2*a.segments,'texture_size':a.texture_size,'uv_projection_coverage':coverage,'projection_max_distance_m':max_dist,'projection_mean_distance_m':mean_dist,'renders':[str(p.relative_to(out)) for p in paths]};(out/'measurements.json').write_text(json.dumps(report,indent=2));bpy.ops.object.select_all(action='DESELECT');target.select_set(True);bpy.context.view_layer.objects.active=target;bpy.ops.wm.save_as_mainfile(filepath=str(out/f'{a.name}.blend'));bpy.ops.export_scene.gltf(filepath=str(out/f'{a.name}.glb'),export_format='GLB',use_selection=True);print('PIPELINE_OK '+json.dumps(report))
 if __name__=='__main__':main()

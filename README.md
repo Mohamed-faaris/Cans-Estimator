@@ -109,3 +109,14 @@ The run reports UV coverage, maximum projection distance and mean projection dis
 - Corrected camera framing so the complete can remains inside each view.
 - The imported OBJ is Y-up via its object transform; bottom-cap classification now runs after transforming the geometry into the normalized Z-up frame. This prevents incorrectly classifying sidewall triangles as cap faces.
 - Replaced the untextured/dark bottom end-cap appearance with a neutral aluminum inspection material. This is a visualization fallback only; it does not alter the source OBJ or the texture-projection pipeline.
+
+## Estimated model end caps (2026-11-28)
+
+The rotational target now includes flat, closed top and bottom aluminum end caps. Both use the same neutral gray material (Flat_Aluminum_EndCaps, RGB 0.34/0.36/0.39) and are excluded from source-label UV projection. The cap material indices are assigned after material slots are created to avoid Blender resetting them when the texture material is attached.
+
+Latest validated estimate:
+- output/estimated-final/scanned_can.blend
+- output/estimated-final/scanned_can.glb
+- output/estimated-final/estimated_contact_sheet.jpg
+- 192 bottom-cap triangles + 192 top-cap triangles (384 end-cap faces)
+- 100% sidewall UV projection coverage
