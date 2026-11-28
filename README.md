@@ -92,3 +92,22 @@ The generated contact sheet now includes:
 The top-texture capture uses transparency only for the texture itself. Product renders restore the opaque studio background before rendering, so overhead images do not have a black background.
 
 Final source dimensions remain 60.400 x 59.776 x 134.577 mm; the cylinder diameter is the mean transverse extent (60.088 mm). The top lid diameter is 51.573 mm.
+
+## Scan vs estimated overlay comparisons
+
+The contact sheet now includes six matched camera poses. For each pose it shows:
+1. Original scanned mesh render
+2. Estimated single-cylinder render
+3. A 50/50 image overlay
+
+The same orthographic/perspective camera transform is used for the scan and estimate in each pair. The overlay preserves the real colour/texture blend where the two silhouettes overlap. Areas visible only in the original scan are cyan; areas visible only in the estimate are orange. These colour fringes make profile and alignment differences easy to see.
+
+Comparison poses: front, back, side, perspective, overhead-front and overhead-front-right.
+
+Comparison outputs are under output/final/comparisons/. The primary contact sheet output/final/contact_sheet.jpg and convenience file output/estimated_contact_sheet.jpg show the 18 comparison tiles. The previous multi-angle product-only sheet is retained as output/final/views_contact_sheet.jpg.
+
+Generate comparisons again:
+
+    blender -b --python scripts/render_comparisons.py -- --blend output/final/coca_cola_can.blend --scan assets/input/3DModel.obj --output /tmp/cans-comparison-layers --size 600
+    python3 scripts/compose_overlays.py --input /tmp/cans-comparison-layers --output output/final/comparisons
+    python3 scripts/make_contact_sheet.py output/final/comparisons --output output/final/contact_sheet.jpg --width 320 --columns 3
