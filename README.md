@@ -8,7 +8,7 @@ A Blender/Python toolkit for inspecting scanned cylindrical products, estimating
 - Seven multi-angle renders of the original scan are generated in `output/inspection-renders/`.
 - Contact sheet: `output/inspection-renders/contact_sheet.jpg`.
 - Original 2048x2048 base-colour texture is retained.
-- The rotational target and texture-bake pipeline is experimental; its output needs visual QA before production use.
+- The rotational target now transfers source UVs by nearest-surface projection for textured OBJ inputs. The Coca-Cola sample passed a visual check; irregular geometry still causes local stretching.
 
 ## Input formats
 
@@ -89,3 +89,16 @@ Executed the original-scan renderer and estimator with Blender 5.3.0 against the
 The original scan views preserve the source label well. The generated rotational target still has large black/missing label regions in its baked texture. The scan is dented and non-axisymmetric, and the current selected-to-active bake does not transfer enough of the source texture reliably. This is a known quality limitation, not a successful texture reconstruction. Use the original scan for visual/reference work until a UV-transfer or nearest-surface projection stage is implemented and validated. The measured dimensions/profile are useful estimates, but require comparison against a known physical measurement before metrology use.
 
 Latest output folders are intentionally git-ignored; only scripts, docs and sample input assets are versioned.
+
+
+## Texture projection implementation
+
+For textured OBJ inputs, the cylindrical target uses direct nearest-surface UV projection instead of selected-to-active baking:
+
+1. Build a BVH over the source scan triangles in the aligned coordinate frame.
+2. Find the nearest source triangle for each target vertex.
+3. Compute barycentric coordinates at the nearest surface point.
+4. Interpolate the source triangle's loop UVs, unwrapping per-triangle horizontal UV seams.
+5. Assign projected UVs to the target and reuse the original base-colour image.
+
+The run reports UV coverage, maximum projection distance and mean projection distance. This avoids bake-ray misses for the sample. The 2026-11-28 Coca-Cola sample run reported 100% vertex coverage, 0.825 mm mean distance and 5.51 mm maximum distance. The projected texture was visually inspected in front and perspective renders and preserves the label far better than the previous bake. Some local distortion remains because the target is rotationally symmetric while the scan contains dents and surface irregularities. The PLY/vertex-colour path still uses emission baking and requires its own validation.

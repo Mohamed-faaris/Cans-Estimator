@@ -83,6 +83,79 @@ def create_cylindrical_target(name,z0,z1,radii,segments,inset):
   face.use_smooth=True
  return obj
 
+def source_basecolor_image(items):
+    for obj in items:
+        for material in obj.data.materials:
+            if not material or not material.use_nodes: continue
+            node = next((n for n in material.node_tree.nodes if n.type == 'TEX_IMAGE' and n.image), None)
+            if node: return node.image
+    return None
+
+def project_source_uv(target, source, max_distance=0.012):
+    """Project each target vertex to the nearest source triangle and interpolate source UVs."""
+    from mathutils.bvhtree import BVHTree
+    vertices, triangles, tri_uvs = [], [], []
+    for obj in source:
+        mesh = obj.data
+        mesh.calc_loop_triangles()
+        offset = len(vertices)
+        vertices.extend([obj.matrix_world @ v.co for v in mesh.vertices])
+        uv_layer = mesh.uv_layers.active
+        if uv_layer is None: raise RuntimeError(f'{obj.name} has no UV layer')
+        for tri in mesh.loop_triangles:
+            triangles.append(tuple(offset + i for i in tri.vertices))
+            tri_uvs.append([Vector((uv_layer.data[li].uv.x, uv_layer.data[li].uv.y, 0.0)) for li in tri.loops])
+    if not triangles: raise RuntimeError('Source mesh has no triangles')
+    tree = BVHTree.FromPolygons(vertices, triangles, all_triangles=True)
+    target_mesh = target.data
+    target_uv = target_mesh.uv_layers.active or target_mesh.uv_layers.new(name='ProjectedSourceUV')
+    projected, misses, distances = {}, 0, []
+    for vert in target_mesh.vertices:
+        point = target.matrix_world @ vert.co
+        nearest, normal, tri_index, distance = tree.find_nearest(point, max_distance)
+        if tri_index is None:
+            projected[vert.index] = None; misses += 1; continue
+        tri = triangles[tri_index]
+        a, b, c = (vertices[i] for i in tri)
+        v0, v1, v2 = b-a, c-a, nearest-a
+        d00, d01, d11 = v0.dot(v0), v0.dot(v1), v1.dot(v1)
+        d20, d21 = v2.dot(v0), v2.dot(v1)
+        denom = d00*d11 - d01*d01
+        if abs(denom) < 1e-16:
+            projected[vert.index] = None; misses += 1; continue
+        wb = (d11*d20 - d01*d21) / denom
+        wc = (d00*d21 - d01*d20) / denom
+        wa = 1.0 - wb - wc
+        uvs = tri_uvs[tri_index]
+        # Unwrap a triangle crossing the source image's horizontal UV seam.
+        us = [uv.x for uv in uvs]
+        for i in (1, 2):
+            while us[i] - us[0] > 0.5: us[i] -= 1.0
+            while us[i] - us[0] < -0.5: us[i] += 1.0
+        uv = Vector((wa*us[0] + wb*us[1] + wc*us[2],
+                     wa*uvs[0].y + wb*uvs[1].y + wc*uvs[2].y))
+        projected[vert.index] = uv
+        distances.append(distance)
+    for loop in target_mesh.loops:
+        uv = projected.get(loop.vertex_index)
+        if uv is not None: target_uv.data[loop.index].uv = uv
+    coverage = 1.0 - misses / max(1, len(target_mesh.vertices))
+    return coverage, (max(distances) if distances else None), (sum(distances)/len(distances) if distances else None)
+
+def assign_projected_texture(target, image):
+    material = bpy.data.materials.new('Projected_Scan_BaseColor')
+    material.use_nodes = True
+    nodes, links = material.node_tree.nodes, material.node_tree.links
+    nodes.clear()
+    tex = nodes.new('ShaderNodeTexImage'); tex.image = image; tex.interpolation = 'Linear'
+    tex.extension = 'REPEAT'
+    emission = nodes.new('ShaderNodeEmission')
+    output = nodes.new('ShaderNodeOutputMaterial')
+    links.new(tex.outputs['Color'], emission.inputs['Color'])
+    links.new(emission.outputs[0], output.inputs['Surface'])
+    target.data.materials.clear(); target.data.materials.append(material)
+    image.pack()
+
 def source_emission(items):
  mode='uv-texture'
  for obj in items:
@@ -127,10 +200,13 @@ def setup_render(obj,outdir,name,size):
 def main():
  a=cli();source_path=Path(a.input).expanduser().resolve();out=Path(a.output).expanduser().resolve()
  if not source_path.exists():raise FileNotFoundError(source_path)
- out.mkdir(parents=True,exist_ok=True);renders_dir=out/'renders';renders_dir.mkdir(exist_ok=True);bpy.ops.object.select_all(action='SELECT');bpy.ops.object.delete(use_global=False);source=import_mesh(source_path);initial=points_world(source);axis,bounds=axis_choice(initial,a.axis);aligned=bake_import_transform(source,axis);z0,z1,radii,nominal,raw=make_profile(aligned,a.slices);appearance=source_emission(source);target=create_cylindrical_target(a.name,z0,z1,radii,a.segments,a.inset)
- if not a.skip_bake:bake_color(target,source,a.texture_size,a.margin,a.ray_distance,out/f'{a.name}_basecolor.png')
+ out.mkdir(parents=True,exist_ok=True);renders_dir=out/'renders';renders_dir.mkdir(exist_ok=True);bpy.ops.object.select_all(action='SELECT');bpy.ops.object.delete(use_global=False);source=import_mesh(source_path);initial=points_world(source);axis,bounds=axis_choice(initial,a.axis);aligned=bake_import_transform(source,axis);z0,z1,radii,nominal,raw=make_profile(aligned,a.slices);source_image=source_basecolor_image(source);appearance=source_emission(source);target=create_cylindrical_target(a.name,z0,z1,radii,a.segments,a.inset)
+ if source_image:
+  coverage,max_dist,mean_dist=project_source_uv(target,source,a.ray_distance);assign_projected_texture(target,source_image);source_image.filepath_raw=str(out/f'{a.name}_source_texture.png');source_image.file_format='PNG';source_image.save()
+ elif not a.skip_bake:
+  coverage,max_dist,mean_dist=0.0,None,None;bake_color(target,source,a.texture_size,a.margin,a.ray_distance,out/f'{a.name}_basecolor.png')
  else:
-  m=bpy.data.materials.new('PreviewMaterial');m.diffuse_color=(.5,.5,.5,1);target.data.materials.append(m)
+  coverage,max_dist,mean_dist=0.0,None,None;m=bpy.data.materials.new('PreviewMaterial');m.diffuse_color=(.5,.5,.5,1);target.data.materials.append(m)
  for obj in source:obj.hide_render=True
- paths=setup_render(target,renders_dir,a.name,a.render_size);values=sorted(v for v in raw if v is not None);report={'input':str(source_path),'appearance_source':appearance,'axis_index_xyz':axis,'input_bounds_extent_m':bounds,'estimated_height_m':z1-z0,'nominal_sidewall_radius_m':nominal,'nominal_sidewall_diameter_m':2*nominal,'radius_samples_min_m':min(values),'radius_samples_max_m':max(values),'profile_slices':a.slices,'target_vertices':len(target.data.vertices),'target_faces':len(target.data.polygons),'texture_size':a.texture_size,'renders':[str(p.relative_to(out)) for p in paths]};(out/'measurements.json').write_text(json.dumps(report,indent=2));bpy.ops.object.select_all(action='DESELECT');target.select_set(True);bpy.context.view_layer.objects.active=target;bpy.ops.wm.save_as_mainfile(filepath=str(out/f'{a.name}.blend'));bpy.ops.export_scene.gltf(filepath=str(out/f'{a.name}.glb'),export_format='GLB',use_selection=True);print('PIPELINE_OK '+json.dumps(report))
+ paths=setup_render(target,renders_dir,a.name,a.render_size);values=sorted(v for v in raw if v is not None);report={'input':str(source_path),'appearance_source':appearance,'axis_index_xyz':axis,'input_bounds_extent_m':bounds,'estimated_height_m':z1-z0,'nominal_sidewall_radius_m':nominal,'nominal_sidewall_diameter_m':2*nominal,'radius_samples_min_m':min(values),'radius_samples_max_m':max(values),'profile_slices':a.slices,'target_vertices':len(target.data.vertices),'target_faces':len(target.data.polygons),'texture_size':a.texture_size,'uv_projection_coverage':coverage,'projection_max_distance_m':max_dist,'projection_mean_distance_m':mean_dist,'renders':[str(p.relative_to(out)) for p in paths]};(out/'measurements.json').write_text(json.dumps(report,indent=2));bpy.ops.object.select_all(action='DESELECT');target.select_set(True);bpy.context.view_layer.objects.active=target;bpy.ops.wm.save_as_mainfile(filepath=str(out/f'{a.name}.blend'));bpy.ops.export_scene.gltf(filepath=str(out/f'{a.name}.glb'),export_format='GLB',use_selection=True);print('PIPELINE_OK '+json.dumps(report))
 if __name__=='__main__':main()
